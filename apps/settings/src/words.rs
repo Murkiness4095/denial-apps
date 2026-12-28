@@ -846,6 +846,7 @@ pub static CHINESE: &[(&str, &str)] = &[
     ("Energy now", "剩余能量"),
     ("Full energy", "满充能量"),
     ("Design energy", "设计能量"),
+    ("Power", "功率"),
     ("Charging · full in {time}", "正在充电 · {time}后充满"),
     ("Charging", "正在充电"),
     ("Fully charged", "已充满"),

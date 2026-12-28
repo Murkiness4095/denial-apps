@@ -102,7 +102,7 @@ impl Settings {
             ("Design charge", battery.charge_design, "mAh"),
         ] {
             if let Some(value) = value {
-                details.push((title, format!("{:.0} {unit}", value * 1000.0)));
+                details.push((title, format!("{:+.0} {unit}", value * 1000.0)));
             }
         }
         for (title, value) in [

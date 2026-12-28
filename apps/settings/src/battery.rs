@@ -567,6 +567,41 @@ fn battery_aggregate_keeps_capacity_weights() {
 
 #[cfg(test)]
 #[test]
+fn gauge_reads_only_the_named_battery_supply() {
+    use std::fs::{create_dir_all, remove_dir_all, write};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let supplies = std::env::temp_dir().join(format!("denial-settings-gauge-{id}"));
+    let battery = supplies.join("pm8150b-battery");
+    create_dir_all(&battery).unwrap();
+    write(battery.join("type"), "Battery\n").unwrap();
+    write(battery.join("current_now"), "-16113\n").unwrap();
+    write(battery.join("charge_full_design"), "3200000\n").unwrap();
+    write(battery.join("energy_full_design"), "12300000\n").unwrap();
+    write(battery.join("cycle_count"), "41\n").unwrap();
+    write(battery.join("time_to_empty_now"), "0\n").unwrap();
+    write(battery.join("time_to_empty_avg"), "7200\n").unwrap();
+    write(battery.join("time_to_full_avg"), "-5\n").unwrap();
+
+    let gauge = Gauge::read(&supplies, "pm8150b-battery");
+    assert!((gauge.current.unwrap() + 0.016113).abs() < f64::EPSILON);
+    assert_eq!(gauge.charge_design, Some(3.2));
+    assert_eq!(gauge.energy_design, Some(12.3));
+    assert_eq!(gauge.cycles, Some(41));
+    assert_eq!(gauge.time_to_empty, Some(7200));
+    assert_eq!(gauge.time_to_full, None);
+    assert!(Gauge::read(&supplies, "../outside").charge_design.is_none());
+    assert!(Gauge::read(&supplies, "other-device").energy_design.is_none());
+
+    remove_dir_all(supplies).unwrap();
+}
+
+#[cfg(test)]
+#[test]
 fn gauge_estimates_and_health_do_not_require_energy_counter() {
     let mut device = test_battery("battery_BAT0", 0.0, 50.0);
     device.gauge = Gauge {
