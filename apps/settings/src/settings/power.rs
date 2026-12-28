@@ -81,15 +81,44 @@ impl Settings {
         if battery.power > 0.0 {
             let title = match battery.charge {
                 Charge::Charging => "Charging at",
-                _ => "Using",
+                Charge::Draining => "Using",
+                Charge::Full | Charge::Held => "Power",
             };
             details.push((title, format!("{:.2} W", battery.power)));
+        }
+        for (title, value) in [
+            ("Voltage", battery.voltage),
+            ("Minimum design voltage", battery.voltage_min_design),
+            ("Maximum design voltage", battery.voltage_max_design),
+        ] {
+            if let Some(volts) = value {
+                details.push((title, format!("{volts:.3} V")));
+            }
+        }
+        for (title, value, unit) in [
+            ("Current", battery.current, "mA"),
+            ("Charge now", battery.charge_now, "mAh"),
+            ("Full charge", battery.charge_full, "mAh"),
+            ("Design charge", battery.charge_design, "mAh"),
+        ] {
+            if let Some(value) = value {
+                details.push((title, format!("{:.0} {unit}", value * 1000.0)));
+            }
+        }
+        for (title, value) in [
+            ("Energy now", battery.energy),
+            ("Full energy", battery.energy_full),
+            ("Design energy", battery.energy_design),
+        ] {
+            if let Some(watt_hours) = value {
+                details.push((title, format!("{watt_hours:.2} Wh")));
+            }
         }
         if !details.is_empty() {
             parts.push(self.chip_row("Battery"));
             parts.push(
                 self.rows_island(details.into_iter(), 0., |(title, value), ends| {
-                    self.row(title, None, title, None, ends)
+                    self.row(title, None, tr(title), None, ends)
                         .child(self.value(value))
                 }),
             );
@@ -641,7 +670,7 @@ fn doing(battery: &Battery, plugged: bool) -> String {
             fill("Charging · full in {time}", &[("time", &lasting(until))])
         }
         (Charge::Charging, None) => tr("Charging").to_owned(),
-        (Charge::Full, _) if plugged => tr("Fully charged").to_owned(),
+        (Charge::Full, _) => tr("Fully charged").to_owned(),
         (Charge::Held, _) => tr("Plugged in, not charging").to_owned(),
         (_, Some(until)) => fill("About {time} left", &[("time", &lasting(until))]),
         (_, None) if plugged => tr("Plugged in").to_owned(),

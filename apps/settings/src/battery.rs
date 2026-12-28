@@ -8,6 +8,7 @@
 //! carry it. Denial holds it, as the user asks on the Battery page.
 
 use std::collections::HashMap;
+use std::path::{Component, Path};
 use std::time::Duration;
 
 use async_channel::Sender;
@@ -28,6 +29,7 @@ const SUPPLIES: &str = "/sys/class/power_supply";
 const LINE_POWER: u32 = 1;
 const BATTERY: u32 = 2;
 const CHARGING: u32 = 1;
+const DISCHARGING: u32 = 2;
 const FULL: u32 = 4;
 const PENDING_CHARGE: u32 = 5;
 
@@ -56,6 +58,16 @@ pub struct Battery {
     pub cycles: Option<u32>,
     /// °C.
     pub temperature: Option<f64>,
+    pub voltage: Option<f64>,
+    pub voltage_min_design: Option<f64>,
+    pub voltage_max_design: Option<f64>,
+    pub current: Option<f64>,
+    pub charge_now: Option<f64>,
+    pub charge_full: Option<f64>,
+    pub charge_design: Option<f64>,
+    pub energy: Option<f64>,
+    pub energy_full: Option<f64>,
+    pub energy_design: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +97,49 @@ pub struct State {
 struct Device {
     path: OwnedObjectPath,
     properties: HashMap<String, OwnedValue>,
+    gauge: Gauge,
+}
+
+#[derive(Default)]
+struct Gauge {
+    current: Option<f64>,
+    charge_now: Option<f64>,
+    charge_full: Option<f64>,
+    charge_design: Option<f64>,
+    energy: Option<f64>,
+    energy_full: Option<f64>,
+    energy_design: Option<f64>,
+    cycles: Option<u32>,
+    time_to_empty: Option<u64>,
+    time_to_full: Option<u64>,
+}
+
+impl Gauge {
+    fn read(supplies: &Path, native_path: &str) -> Self {
+        let mut components = Path::new(native_path).components();
+        let (Some(Component::Normal(name)), None) = (components.next(), components.next()) else {
+            return Self::default();
+        };
+        let battery = supplies.join(name);
+        if !std::fs::read_to_string(battery.join("type")).is_ok_and(|kind| kind.trim() == "Battery") {
+            return Self::default();
+        }
+        let read = |name| std::fs::read_to_string(battery.join(name)).ok();
+        let micro = |name| Some(read(name)?.trim().parse::<i64>().ok()? as f64 / 1_000_000.0);
+        let seconds = |name| read(name)?.trim().parse::<u64>().ok().filter(|&value| value > 0);
+        Self {
+            current: micro("current_now"),
+            charge_now: micro("charge_now").filter(|&value| value >= 0.0),
+            charge_full: micro("charge_full").filter(|&value| value > 0.0),
+            charge_design: micro("charge_full_design").filter(|&value| value > 0.0),
+            energy: micro("energy_now").filter(|&value| value >= 0.0),
+            energy_full: micro("energy_full").filter(|&value| value > 0.0),
+            energy_design: micro("energy_full_design").filter(|&value| value > 0.0),
+            cycles: read("cycle_count").and_then(|value| value.trim().parse().ok()),
+            time_to_empty: seconds("time_to_empty_now").or_else(|| seconds("time_to_empty_avg")),
+            time_to_full: seconds("time_to_full_now").or_else(|| seconds("time_to_full_avg")),
+        }
+    }
 }
 
 impl Device {
@@ -173,7 +228,21 @@ fn battery(devices: &[Device]) -> Option<Battery> {
             .map(|device| device.number(name))
             .sum::<f64>()
     };
-    let (energy, full, power) = (sum("Energy"), sum("EnergyFull"), sum("EnergyRate"));
+    let (full, power) = (sum("EnergyFull"), sum("EnergyRate"));
+    let single = match batteries.as_slice() {
+        [battery] => Some(*battery),
+        _ => None,
+    };
+    let sum_known = |reading: fn(&Device) -> Option<f64>| {
+        batteries.iter().map(|device| reading(device)).sum::<Option<f64>>()
+    };
+    let energy = sum_known(|device| device.gauge.energy.or_else(|| device.positive_number("Energy")));
+    let energy_full = sum_known(|device| {
+        device.gauge.energy_full.or_else(|| device.positive_number("EnergyFull"))
+    });
+    let energy_design = sum_known(|device| {
+        device.gauge.energy_design.or_else(|| device.positive_number("EnergyFullDesign"))
+    });
     let states: Vec<u32> = batteries
         .iter()
         .map(|device| device.get("State").unwrap_or(0))
@@ -187,47 +256,69 @@ fn battery(devices: &[Device]) -> Option<Battery> {
     } else {
         Charge::Draining
     };
-    let hours = match charge {
-        Charge::Charging if unweighted_level.is_none() => (full - energy) / power,
-        // Full and off the charger, it drains like any other.
-        Charge::Draining | Charge::Full
-            if unweighted_level.is_none() || (energy > 0.0 && power > 0.0) =>
-        {
-            energy / power
-        }
-        Charge::Held | Charge::Charging | Charge::Draining | Charge::Full => f64::NAN,
+    let time = |device: &Device, property, fallback| {
+        device.get::<i64>(property)
+            .and_then(|seconds| u64::try_from(seconds).ok())
+            .filter(|&seconds| seconds > 0)
+            .or(fallback)
+            .map(Duration::from_secs)
     };
-    let (level, health) = if let Some(level) = unweighted_level {
-        (level, None)
-    } else {
-        let level = batteries
+    let hours = |watt_hours: f64| {
+        let seconds = 3600.0 * watt_hours / power;
+        (power > 0.0 && seconds > 0.0)
+            .then(|| Duration::try_from_secs_f64(seconds).ok())
+            .flatten()
+    };
+    let until = match charge {
+        Charge::Charging => single
+            .and_then(|device| time(device, "TimeToFull", device.gauge.time_to_full))
+            .or_else(|| hours(energy_full? - energy?)),
+        Charge::Draining if states.contains(&DISCHARGING) => single
+            .and_then(|device| time(device, "TimeToEmpty", device.gauge.time_to_empty))
+            .or_else(|| hours(energy?)),
+        _ => None,
+    };
+    let level = unweighted_level.unwrap_or_else(|| {
+        batteries
             .iter()
             .map(|device| device.number("Percentage") * device.number("EnergyFull"))
-            .sum::<f64>()
-            / full;
-        let design = sum("EnergyFullDesign");
-        let health = (design > 0.0).then(|| (full / design * 100.0).min(100.0));
-        (level, health)
-    };
+            .sum::<f64>() / full
+    });
+    let health = energy_full.zip(energy_design)
+        .or_else(|| {
+            let gauge = &single?.gauge;
+            gauge.charge_full.zip(gauge.charge_design)
+        })
+        .map(|(full, design)| (full / design * 100.0).min(100.0));
     Some(Battery {
         level,
         charge,
-        until: (hours > 0.0)
-            .then(|| Duration::try_from_secs_f64(hours * 3600.0).ok())
-            .flatten(),
+        until,
         power,
         health,
         cycles: batteries
             .iter()
-            .filter_map(|device| device.get::<i32>("ChargeCycles"))
-            .filter(|&cycles| cycles >= 0)
-            .max()
-            .map(|cycles| cycles as u32),
+            .filter_map(|device| {
+                device.get::<i32>("ChargeCycles")
+                    .and_then(|cycles| u32::try_from(cycles).ok())
+                    .or(device.gauge.cycles)
+            })
+            .max(),
         temperature: batteries
             .iter()
             .map(|device| device.number("Temperature"))
-            .filter(|&celsius| celsius != 0.0)
+            .filter(|&celsius| celsius.is_finite() && celsius != 0.0)
             .reduce(f64::max),
+        voltage: single.and_then(|device| device.positive_number("Voltage")),
+        voltage_min_design: single.and_then(|device| device.positive_number("VoltageMinDesign")),
+        voltage_max_design: single.and_then(|device| device.positive_number("VoltageMaxDesign")),
+        current: single.and_then(|device| device.gauge.current),
+        charge_now: single.and_then(|device| device.gauge.charge_now),
+        charge_full: single.and_then(|device| device.gauge.charge_full),
+        charge_design: single.and_then(|device| device.gauge.charge_design),
+        energy,
+        energy_full,
+        energy_design,
     })
 }
 
@@ -247,10 +338,19 @@ async fn read(bus: &Connection) -> zbus::Result<State> {
                 &(DEVICE,),
             )
             .await?;
-        devices.push(Device {
+        let mut device = Device {
             path,
             properties: reply.body().deserialize()?,
-        });
+            gauge: Gauge::default(),
+        };
+        if device.get::<u32>("Type") == Some(BATTERY)
+            && device.get("PowerSupply") == Some(true)
+            && device.get("IsPresent") == Some(true)
+            && let Some(native_path) = device.get::<String>("NativePath")
+        {
+            device.gauge = Gauge::read(Path::new(SUPPLIES), &native_path);
+        }
+        devices.push(device);
     }
     let plugged = devices.iter().any(|device| {
         device.get::<u32>("Type") == Some(LINE_POWER)
@@ -376,6 +476,11 @@ fn battery_without_full_energy_uses_the_gauge_percentage() {
     let mut devices = [Device {
         path: OwnedObjectPath::try_from("/org/freedesktop/UPower/devices/battery_pm8150b_battery")
             .unwrap(),
+        gauge: Gauge {
+            charge_design: Some(3.2),
+            current: Some(0.016),
+            ..Gauge::default()
+        },
         properties: [
             ("Type".into(), OwnedValue::from(BATTERY)),
             ("PowerSupply".into(), OwnedValue::from(true)),
@@ -393,6 +498,11 @@ fn battery_without_full_energy_uses_the_gauge_percentage() {
     assert_eq!(status.charge, Charge::Charging);
     assert_eq!(status.health, None);
     assert_eq!(status.until, None);
+    assert_eq!(status.voltage, Some(4.31));
+    assert_eq!(status.current, Some(0.016));
+    assert_eq!(status.charge_design, Some(3.2));
+    assert_eq!(status.energy_design, Some(12.3));
+    assert_eq!(status.energy_full, None);
 
     devices[0]
         .properties
@@ -413,6 +523,7 @@ fn test_battery(name: &str, full: f64, level: f64) -> Device {
     Device {
         path: OwnedObjectPath::try_from(format!("/org/freedesktop/UPower/devices/{name}"))
             .unwrap(),
+        gauge: Gauge::default(),
         properties: [
             ("Type".into(), OwnedValue::from(BATTERY)),
             ("PowerSupply".into(), OwnedValue::from(true)),
@@ -440,6 +551,7 @@ fn battery_aggregate_keeps_capacity_weights() {
             ("Energy".into(), OwnedValue::from(energy)),
             ("EnergyFullDesign".into(), OwnedValue::from(design)),
             ("EnergyRate".into(), OwnedValue::from(rate)),
+            ("State".into(), OwnedValue::from(DISCHARGING)),
         ]);
     }
     devices[2].properties.extend([
@@ -451,6 +563,33 @@ fn battery_aggregate_keeps_capacity_weights() {
     assert_eq!(status.charge, Charge::Draining);
     assert_eq!(status.health, Some(80.0));
     assert_eq!(status.until, Some(Duration::from_secs(11 * 3600)));
+}
+
+#[cfg(test)]
+#[test]
+fn gauge_estimates_and_health_do_not_require_energy_counter() {
+    let mut device = test_battery("battery_BAT0", 0.0, 50.0);
+    device.gauge = Gauge {
+        charge_full: Some(2.5),
+        charge_design: Some(3.0),
+        time_to_full: Some(60),
+        time_to_empty: Some(270),
+        ..Gauge::default()
+    };
+    device.properties.extend([
+        ("Voltage".into(), OwnedValue::from(4.0)),
+        ("State".into(), OwnedValue::from(CHARGING)),
+        ("TimeToFull".into(), OwnedValue::from(180_i64)),
+        ("TimeToEmpty".into(), OwnedValue::from(-1_i64)),
+    ]);
+    let mut devices = [device];
+    let charging = battery(&devices).unwrap();
+    assert_eq!(charging.health.unwrap().round(), 83.0);
+    assert_eq!(charging.until, Some(Duration::from_secs(180)));
+    devices[0].properties.insert("State".into(), OwnedValue::from(DISCHARGING));
+    assert_eq!(battery(&devices).unwrap().until, Some(Duration::from_secs(270)));
+    devices[0].properties.insert("State".into(), OwnedValue::from(FULL));
+    assert_eq!(battery(&devices).unwrap().until, None);
 }
 
 #[cfg(test)]
@@ -488,6 +627,7 @@ fn reads_upower() {
 fn charge_limits_only_use_supported_levels_on_present_system_batteries() {
     let mut device = Device {
         path: OwnedObjectPath::try_from("/org/freedesktop/UPower/devices/battery_BAT0").unwrap(),
+        gauge: Gauge::default(),
         properties: [
             ("Type".to_owned(), OwnedValue::from(BATTERY)),
             ("PowerSupply".to_owned(), OwnedValue::from(true)),
